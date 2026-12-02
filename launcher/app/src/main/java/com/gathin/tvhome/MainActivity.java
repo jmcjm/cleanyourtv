@@ -121,6 +121,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener, W
      */
     private static final long TIME_VALID_AFTER_MS = 1_735_689_600_000L;
     private String liveTvPkg;
+    private boolean homeIgnoreChannelKeys;
     /** Launcher settings' change count this Home was built with (see onResume). */
     private long settingsRevision;
     /** Idle time on Home before ClockActivity; 0 is off (config.xml, home_idle_clock_minutes). */
@@ -271,6 +272,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener, W
     /** config settings_key_keycodes / settings_key_panel, so the Settings button works on Home without HomeKeyService. */
     private int[] settingsKeycodes = new int[0];
     private boolean settingsKeyPanel;
+    private boolean settingsKeyClearTask;
     /** Calmer motion for weak GPUs (config.xml, reduced_motion): stiff spring, short fades, no replay. */
     private boolean reducedMotion;
     /** config.xml dock_row: the first row is a separate dock (band, parked low, top shelf) rather than plain grid. */
@@ -291,6 +293,8 @@ public class MainActivity extends Activity implements AppAdapter.TileListener, W
     private static LocalDate lastPetalShower;
     /** boot_to_live_tv: open the Live TV app on the first Home of each boot. */
     private boolean bootToLiveTv;
+    /** The input in the Live TV tile's launch_actions ("input:<id>"), opened at power-on instead of the Live TV app. */
+    private String bootInputId;
     /** open_on_start_choice: the app picked in Launcher settings may open on the first Home of each boot. */
     private boolean openOnStartChoice;
     /** open_on_start_network_wait, in ms; the boot's app while it waits for the network, and until when. */
@@ -338,6 +342,8 @@ public class MainActivity extends Activity implements AppAdapter.TileListener, W
      * reach Home after onPause, when that key opened another app, and must not start the clock over the app.
      */
     private boolean resumed;
+    /** Some Home between onResume and onPause, for HomeKeyService's second look after a stock_home_redirect. */
+    static volatile boolean inFront;
     /** Rebuild the tiles on the way back to Home only when apps changed meanwhile (TileRefresh). */
     private final TileRefresh tileRefresh = new TileRefresh();
     /** PackageManager's change counter at the last rebuild, to catch a package broadcast that never arrived. */
@@ -488,6 +494,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener, W
         applyAllAppsHandler(getResources().getBoolean(R.bool.home_sections_layout));
         settingsKeycodes = cfg.settingsKeycodes;
         settingsKeyPanel = cfg.settingsKeyPanel;
+        settingsKeyClearTask = cfg.settingsKeyClearTask;
         // home_sections_layout: the grid becomes the five-column All apps drawer, with no dock row.
         homeLayout = getResources().getBoolean(R.bool.home_sections_layout);
         COLUMNS = homeLayout ? 5 : cfg.columns;
@@ -500,9 +507,11 @@ public class MainActivity extends Activity implements AppAdapter.TileListener, W
         festival = cfg.festival;
         festive = festival.active(LocalDate.now());
         liveTvPkg = cfg.liveTvPackage;
+        homeIgnoreChannelKeys = cfg.homeIgnoreChannelKeys;
         idleClockMs = cfg.homeIdleClockMinutes * MINUTE_MS;
         backOpensClock = cfg.backOpensClock;
         bootToLiveTv = cfg.bootToLiveTv;
+        bootInputId = LaunchActions.inputId(cfg.launchActions.get(cfg.liveTvPackage));
         openOnStartChoice = cfg.openOnStartChoice;
         openOnStartWaitMs = cfg.openOnStartNetworkWait * 1000L;
         openOnStartOnWake = OpenOnStart.onWake(cfg.openOnStartChoice, cfg.openOnStartOnWake);
@@ -690,8 +699,8 @@ public class MainActivity extends Activity implements AppAdapter.TileListener, W
         });
         grid.setHasFixedSize(true);
         grid.setItemAnimator(null);
-        // Tiles that scroll out while one is carried come back from the view cache without a rebind; set their
-        // dimming again whenever one attaches, so none stays dim after the drop.
+        // Tiles that scroll out while reordering come back from the view cache without a rebind; set their
+        // dimming again whenever one attaches, so alpha matches the current mode.
         grid.addOnChildAttachStateChangeListener(new RecyclerView.OnChildAttachStateChangeListener() {
             @Override
             public void onChildViewAttachedToWindow(@NonNull View v) {
@@ -764,6 +773,18 @@ public class MainActivity extends Activity implements AppAdapter.TileListener, W
             // Cold start or column count > 4: the first focus can run before the grid has its final width or
             // padding, leaving the glass at the XML design size until a key is pressed.
             grid.post(this::refitGlass);
+        });
+
+        // The wallpaper caption sits on the screen, not in the grid: fade it while the grid is scrolled away from
+        // the dock, so its text never lies over the tiles.
+        final int captionScrollSlop = Math.round(12 * density);
+        grid.addOnScrollListener(new RecyclerView.OnScrollListener() {
+            @Override
+            public void onScrolled(@NonNull RecyclerView rv, int dx, int dy) {
+                if (wallpaperPlayer == null) return;
+                wallpaperPlayer.scrolledAway(rv.canScrollVertically(-1)
+                        && rv.computeVerticalScrollOffset() > captionScrollSlop);
+            }
         });
 
         // Keep the glass glued to its tile while the grid scrolls.
@@ -869,9 +890,12 @@ public class MainActivity extends Activity implements AppAdapter.TileListener, W
             ((TextView) btnSettings).setText(R.string.launcher_settings);
             ((TextView) btnSettings).setCompoundDrawablesRelativeWithIntrinsicBounds(R.drawable.ic_home_settings_pill, 0, 0, 0);
         }
+        boolean buttonPanel = cfg.settingsButtonPanel;
         btnSettings.setOnClickListener(v -> {
             if (launcherSettingsButton) startActivityForResult(
                     new Intent(this, LauncherSettingsActivity.class), LAUNCHER_SETTINGS_REQUEST);
+            // settings_button_panel: the on-screen button opens the same quick panel as settings_key_panel's keys.
+            else if (buttonPanel) open(new Intent(this, QuickSettingsActivity.class));
             else open(systemIntent(Settings.ACTION_SETTINGS));
         });
         btnReorder = findViewById(R.id.btnReorder);
@@ -976,15 +1000,8 @@ public class MainActivity extends Activity implements AppAdapter.TileListener, W
         if (festive) applyFestiveSkin((TextView) btnInputs, (TextView) btnSettings);
 
         // Hide the glass when focus leaves the tiles.
-        getWindow().getDecorView().getViewTreeObserver().addOnGlobalFocusChangeListener((oldF, newF) -> {
-            boolean onTile = newF != null && (newF.getId() == R.id.card || newF.getId() == R.id.wnCard
-                    || HomeSections.isTile(newF));
-            if (!onTile) hideGlass();
-            // The backdrop's image and tint belong to Home's cards and tiles; anything else has the plain gradient.
-            if (backdrop != null && newF != null && newF.getId() != R.id.wnCard && !HomeSections.isTile(newF)) {
-                backdrop.showTint(0);
-            }
-        });
+        // Taken off in onDestroy: recreate() keeps the window, and a listener left on it held every earlier Home.
+        getWindow().getDecorView().getViewTreeObserver().addOnGlobalFocusChangeListener(glassFocusListener);
 
         packageFilter.addAction(Intent.ACTION_PACKAGE_ADDED);
         packageFilter.addAction(Intent.ACTION_PACKAGE_REMOVED);
@@ -1006,7 +1023,10 @@ public class MainActivity extends Activity implements AppAdapter.TileListener, W
             }
         }
 
-        ConnectivityManager cm = getSystemService(ConnectivityManager.class);
+        // From the application, not this activity: on Android 12 a ConnectivityManager keeps the context it was
+        // made with (its static sInstance, and the callback Messenger the system holds), so every recreate() left
+        // the previous Home and its bitmaps behind.
+        ConnectivityManager cm = getApplicationContext().getSystemService(ConnectivityManager.class);
         TvInputManager tim = (TvInputManager) getSystemService(TV_INPUT_SERVICE);
         if (tim != null) tim.registerCallback(inputCallback, handler);
         if (cm != null) {
@@ -1156,6 +1176,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener, W
     protected void onResume() {
         super.onResume();
         resumed = true;
+        inFront = true;
         // A festival that started or ended while Home was in the background: rebuild with or without it.
         if (festive != festival.active(LocalDate.now())) {
             recreate();
@@ -1377,6 +1398,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener, W
     protected void onPause() {
         super.onPause();
         resumed = false;
+        inFront = false;
         // No UP reaches a paused Home, so a vendor-key hold it saw go down would still open its app later.
         // Only Home's own share is dropped: a key service that saw the same DOWN keeps its hold.
         RemoteKeys.release(this);
@@ -1413,6 +1435,12 @@ public class MainActivity extends Activity implements AppAdapter.TileListener, W
         handler.removeCallbacks(clockCheck);
         stopped = true;
         tileRefresh.onStop();
+        // With a key helper on, the process stays in the foreground: Android sends RUNNING_LOW once, often while
+        // Home is still in front (which keeps everything), and calls onTrimMemory again only when the level
+        // changes. Read the level now that Home is gone, so the tiles go even when the callback came too early.
+        android.app.ActivityManager.RunningAppProcessInfo state = new android.app.ActivityManager.RunningAppProcessInfo();
+        android.app.ActivityManager.getMyMemoryState(state);
+        if (MemoryTrimPolicy.shouldRelease(state.lastTrimLevel, started)) onTrimMemory(state.lastTrimLevel);
     }
 
     /**
@@ -1452,9 +1480,22 @@ public class MainActivity extends Activity implements AppAdapter.TileListener, W
         }
     }
 
+    /** Hides the glass when focus leaves the tiles (added in onCreate, removed in onDestroy). */
+    private final ViewTreeObserver.OnGlobalFocusChangeListener glassFocusListener = (oldF, newF) -> {
+        boolean onTile = newF != null && (newF.getId() == R.id.card || newF.getId() == R.id.wnCard
+                || HomeSections.isTile(newF));
+        if (!onTile) hideGlass();
+        // The backdrop's image and tint belong to Home's cards and tiles; anything else has the plain gradient.
+        if (backdrop != null && newF != null && newF.getId() != R.id.wnCard && !HomeSections.isTile(newF)) {
+            backdrop.showTint(0);
+        }
+    };
+
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        ViewTreeObserver tree = getWindow().getDecorView().getViewTreeObserver();
+        if (tree.isAlive()) tree.removeOnGlobalFocusChangeListener(glassFocusListener);
         RemoteKeys.release(this);
         cancelHoldOk();
         if (gameDay != null) gameDay.shutdown();
@@ -1463,7 +1504,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener, W
         unregisterReceiver(packageReceiver);
         if (openOnStartOnWake) unregisterReceiver(wakeReceiver);
         wallpaperPlayer.close();
-        ConnectivityManager cm = getSystemService(ConnectivityManager.class);
+        ConnectivityManager cm = getApplicationContext().getSystemService(ConnectivityManager.class);   // as registered
         TvInputManager tim = (TvInputManager) getSystemService(TV_INPUT_SERVICE);
         if (tim != null) tim.unregisterCallback(inputCallback);
         if (cm != null) {
@@ -1482,8 +1523,11 @@ public class MainActivity extends Activity implements AppAdapter.TileListener, W
         for (int code : settingsKeycodes) {
             if (event.getKeyCode() != code) continue;
             if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) {
-                open(settingsKeyPanel ? new Intent(this, QuickSettingsActivity.class)
-                        : systemIntent(Settings.ACTION_SETTINGS));
+                Intent settings = settingsKeyPanel ? new Intent(this, QuickSettingsActivity.class)
+                        : systemIntent(Settings.ACTION_SETTINGS);
+                // settings_key_clear_task, as in HomeKeyService: Back from Settings goes Home, not to a vendor page.
+                if (settingsKeyClearTask && !settingsKeyPanel) settings.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TASK);
+                open(settings);
             }
             return true;
         }
@@ -1504,6 +1548,9 @@ public class MainActivity extends Activity implements AppAdapter.TileListener, W
      */
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
+        // A real key, not onUserInteraction: that also runs when the firmware starts Live TV over Home at power-on.
+        if (event.getAction() == KeyEvent.ACTION_DOWN) HomeKeyService.keyOnHome();
+        if (homeIgnoreChannelKeys && RemoteKeys.isChannelKey(event.getKeyCode())) return true;
         if (homeFresh && event.getAction() == KeyEvent.ACTION_DOWN
                 && (event.getKeyCode() == KeyEvent.KEYCODE_DPAD_UP || event.getKeyCode() == KeyEvent.KEYCODE_DPAD_DOWN
                 || event.getKeyCode() == KeyEvent.KEYCODE_DPAD_LEFT || event.getKeyCode() == KeyEvent.KEYCODE_DPAD_RIGHT)) {
@@ -1728,7 +1775,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener, W
         dimOthers();
     }
 
-    /** While a tile is carried, every other tile is dimmed so the carried one stands out; otherwise all are full. */
+    /** Applies tileAlpha to every attached tile (carried tile bright; the rest dim while reordering). */
     private void dimOthers() {
         for (int i = 0; i < grid.getChildCount(); i++) {
             View item = grid.getChildAt(i);
@@ -1736,13 +1783,13 @@ public class MainActivity extends Activity implements AppAdapter.TileListener, W
         }
     }
 
-    /** A tile's alpha: dim unless it is the carried one, or, in edit-dock mode, a dock tile other than the chosen place. */
+    /** A tile's alpha: the carried tile stays bright; every other tile is dim while reordering, including after a
+     * drop, until Back ends the mode. In edit-dock mode, dock tiles other than the chosen place are dimmed. */
     private float tileAlpha(int pos) {
         if (movingKey != null) {
             return pos != RecyclerView.NO_POSITION && movingKey.equals(adapter.keyAt(pos)) ? 1f : 0.45f;
         }
-        if (dockEditSlot >= 0 && pos >= 0 && pos < COLUMNS && pos != dockEditSlot) return 0.45f;
-        return 1f;
+        return GridNavigation.idleAlpha(pos, COLUMNS, dockEditing, dockEditSlot, reordering);
     }
 
     /** Ends the mode and saves the order if it changed since the mode started. */
@@ -1753,6 +1800,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener, W
         dockEditAppKey = null;
         drop();
         reordering = false;
+        dimOthers();   // drop() ran while reordering was still on; restore full brightness now the mode is off
         adapter.setReordering(false);
         glass.setAccent(festive ? festival.accentColor() : 0);
         btnReorder.setActivated(false);
@@ -2717,15 +2765,12 @@ public class MainActivity extends Activity implements AppAdapter.TileListener, W
 
     private String readStatsLine() {
         int cpu = cpuPercent();
-        if (cpu < 0) {
-            try {
-                Thread.sleep(200);             // second sample, so the first line already has a CPU figure
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                return "";
-            }
-            cpu = cpuPercent();
-        }
+        // cpu < 0 on the first call after a resume (needs two samples to compute a delta).
+        // The 200 ms wait that used to force a second sample here landed in the system draw-burst,
+        // producing a falsely high figure (77–99 %) on an idle device (#4545). The line already
+        // omits CPU when cpu < 0, so the first tick shows memory and storage only; CPU appears
+        // correctly from the second poll after a full STATS_MS window.
+        //
         // Android 8 and later hide /proc/stat from apps on many TVs: then the line leaves CPU out rather than
         // showing a dash that never fills in.
         StringBuilder line = new StringBuilder();
@@ -2756,29 +2801,37 @@ public class MainActivity extends Activity implements AppAdapter.TileListener, W
     private int cpuFromProcStat() {
         String s = readFirstLine("/proc/stat");
         if (s == null || !s.startsWith("cpu")) return CPU_UNREADABLE;
+        long[] result = parseProcStatLine(s, cpuTotalPrev, cpuIdlePrev);
+        if (result == null) return CPU_UNREADABLE;
+        cpuTotalPrev = result[0];
+        cpuIdlePrev  = result[1];
+        return (int) result[2];
+    }
+
+    /**
+     * Pure parser for a /proc/stat "cpu ..." line. prev[0]=totalPrev, prev[1]=idlePrev (both -1 on
+     * first call). Returns {newTotal, newIdle, busyPercent} or null on parse error; busyPercent is
+     * -1 when only the first sample has been taken (delta not yet available). Package-visible for
+     * unit tests.
+     */
+    static long[] parseProcStatLine(String s, long totalPrev, long idlePrev) {
         String[] t = s.trim().split("\\s+");
-        if (t.length < 5) return CPU_UNREADABLE;
+        if (t.length < 5) return null;
         try {
             long user = Long.parseLong(t[1]), nice = Long.parseLong(t[2]), sys = Long.parseLong(t[3]);
             long idle = Long.parseLong(t[4]);
             long iowait = t.length > 5 ? Long.parseLong(t[5]) : 0;
-            long irq = t.length > 6 ? Long.parseLong(t[6]) : 0;
-            long soft = t.length > 7 ? Long.parseLong(t[7]) : 0;
-            long total = user + nice + sys + idle + iowait + irq + soft;
+            long irq    = t.length > 6 ? Long.parseLong(t[6]) : 0;
+            long soft   = t.length > 7 ? Long.parseLong(t[7]) : 0;
+            long total  = user + nice + sys + idle + iowait + irq + soft;
             long idleAll = idle + iowait;
-            if (cpuTotalPrev < 0) {
-                cpuTotalPrev = total;
-                cpuIdlePrev = idleAll;
-                return -1;
-            }
-            long dt = total - cpuTotalPrev, di = idleAll - cpuIdlePrev;
-            cpuTotalPrev = total;
-            cpuIdlePrev = idleAll;
-            if (dt <= 0) return -1;
+            if (totalPrev < 0) return new long[]{total, idleAll, -1};
+            long dt = total - totalPrev, di = idleAll - idlePrev;
+            if (dt <= 0) return new long[]{total, idleAll, -1};
             int busy = (int) Math.round((dt - di) * 100.0 / dt);
-            return Math.max(0, Math.min(100, busy));
+            return new long[]{total, idleAll, Math.max(0, Math.min(100, busy))};
         } catch (NumberFormatException e) {
-            return CPU_UNREADABLE;
+            return null;
         }
     }
 
@@ -2982,8 +3035,13 @@ public class MainActivity extends Activity implements AppAdapter.TileListener, W
     /** The first top-bar button after Inputs that is shown, in bar order (top_bar_apps, the network pill, ...); Settings is always there. */
     private View firstTopButton() {
         ViewGroup bar = findViewById(R.id.topButtons);
-        for (int i = 0; i < bar.getChildCount(); i++) {
-            View button = bar.getChildAt(i);
+        // The Hebrew layout (layout-iw) lists the bar mirrored, Settings first and Inputs last, so bar order
+        // runs from the end there. Walking it forwards returned Settings, and the pill key guard then treated
+        // Settings as both ends of the bar: Right from Settings was swallowed and never reached Wi-Fi.
+        boolean rtl = getResources().getBoolean(R.bool.rtl_menu_bar);
+        int n = bar.getChildCount();
+        for (int k = 0; k < n; k++) {
+            View button = bar.getChildAt(rtl ? n - 1 - k : k);
             if (button != btnInputs && button.getVisibility() == View.VISIBLE) return button;
         }
         return findViewById(R.id.btnSettings);
@@ -3026,7 +3084,10 @@ public class MainActivity extends Activity implements AppAdapter.TileListener, W
             button.setCompoundDrawableTintList(null);
             button.setContentDescription(label);
             Intent target = launch;
-            button.setOnClickListener(v -> open(new Intent(target)));
+            // An input: action switches the TV input, as the tile for the same app does.
+            String inputId = LaunchActions.inputId(launchActions.get(pkg));
+            if (inputId != null) button.setOnClickListener(v -> openInput(inputId));
+            else button.setOnClickListener(v -> open(new Intent(target)));
             // After the network pill and the VPN pill; the Hebrew bar runs the other way, so before both there.
             bar.addView(button, bar.indexOfChild(getResources().getBoolean(R.bool.rtl_menu_bar) ? btnVpn : btnWifi));
             topAppButtons.add(button);
@@ -3170,7 +3231,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener, W
             else if (hour < 21) res = R.string.good_afternoon;
             else res = R.string.good_night;
         } else if ("da".equals(lang)) {
-            // Danish day parts: "God morgen" until 11, then "God formiddag" to noon.
+            // Danish day parts: "Godmorgen" until 11, then "God formiddag" to noon.
             if (hour < 5) res = R.string.good_night;
             else if (hour < 11) res = R.string.good_morning;
             else if (hour < 12) res = R.string.good_forenoon;
@@ -3360,7 +3421,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener, W
         int flame = 0;
         boolean steady = false;
         try {
-            ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            ConnectivityManager cm = getApplicationContext().getSystemService(ConnectivityManager.class);
             boolean wifi = false, ethernet = false;
             // All networks, not just the active one: with a VPN up the active network is the VPN itself.
             for (Network net : cm != null ? cm.getAllNetworks() : new Network[0]) {
@@ -3664,6 +3725,10 @@ public class MainActivity extends Activity implements AppAdapter.TileListener, W
         String target = bootToLiveTv ? liveTvPkg : app;
         if (!OpenOnStart.due(boot, prefs.getInt(OpenOnStart.BOOT_KEY, -1), target, getPackageName())) return false;
         if (!prefs.edit().putInt(OpenOnStart.BOOT_KEY, boot).commit()) return false;
+        if (bootToLiveTv && bootInputId != null) {
+            openInput(bootInputId);
+            return true;
+        }
         Intent i = bootToLiveTv ? liveTvIntent() : OpenOnStart.intent(getPackageManager(), app);
         if (i == null) return false;
         return openWhenReady(i);

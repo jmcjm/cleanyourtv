@@ -14,8 +14,8 @@ android {
         minSdk 26
         targetSdk 34
         // CI release builds pass -PversionCode and -PversionName from the tag; local builds keep these.
-        versionCode providers.gradleProperty('versionCode').map { it as int }.getOrElse(12)
-        versionName providers.gradleProperty('versionName').getOrElse('3.3')
+        versionCode providers.gradleProperty('versionCode').map { it as int }.getOrElse(15)
+        versionName providers.gradleProperty('versionName').getOrElse('3.6')
     }
 
     signingConfigs {
